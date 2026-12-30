@@ -69,6 +69,17 @@ b13pro-ctl reset
 ### 更多实用命令
 
 ```bash
+# 切换不同的显示模式（物理输出始终保持 3200x2400 @ 60Hz，默认 1600x1200@2x）
+b13pro-ctl --mode 3200x2400@1x    # 或 --mode native
+b13pro-ctl --mode 800x600@2x      # 或 --mode large
+b13pro-ctl --mode 1280x960@2x     # 或 --mode macbook
+b13pro-ctl --mode 1440x1080@2x    # 或 --mode medium
+b13pro-ctl --mode 1920x1440@2x    # 或 --mode wide
+
+# 列出全部 6 种内置模式及当前 macOS 实机暴露的可用模式（支持 --json）
+b13pro-ctl modes
+b13pro-ctl modes --json
+
 # 强制重新注入优化 EDID（跳过幂等快速路径）
 b13pro-ctl apply --force
 
@@ -96,6 +107,21 @@ b13pro-ctl --version
 b13pro-ctl --help
 ```
 
+### 支持的 6 种显示模式（`--mode`）
+
+所有模式均将 DisplayPort 物理信号锁定在 **`3200×2400 @ 60Hz`**（杜绝显示器主板二次非整数插值），支持用分辨率或别名指定；不传 `--mode` 时默认使用已验证最佳的 `1600x1200@2x`：
+
+| 模式 (`--mode`) | 别名 | 帧缓冲像素 | 像素映射类型 | 特点与适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`1600x1200@2x`** | `default` | `3200×2400` | **点对点 1:1** | **默认推荐**：约 300 PPI 2× HiDPI，锐利度与字号最均衡 |
+| **`3200x2400@1x`** | `native` | `3200×2400` | **点对点 1:1** | 原生 1:1 无缩放，适合看大图纸、全页 PDF 或超高信息密度 |
+| **`800x600@2x`** | `large` | `1600×1200` | **整数倍 2:1** | 超大字 HiDPI，1 逻辑点对应 `4×4` 物理像素，适合大字阅读 |
+| **`1280x960@2x`** | `macbook` | `2560×1920` | 单次 DCP 缩放 | 字号最接近 13 寸 MacBook 默认舒适度 |
+| **`1440x1080@2x`** | `medium` | `2880×2160` | 单次 DCP 缩放 | 字号介于 `1280×960` 与 `1600×1200` 之间 |
+| **`1920x1440@2x`** | `wide` | `3840×2880` | 单次 DCP 缩放 | 超采样下采样至 `3200×2400`，提供更大工作空间 |
+
+> 提示：已处于优化 EDID 状态时，在不同 `--mode` 之间切换会自动走快速路径，无需重新注入 EDID，不到 1 秒即可平滑切换。具体可用档位取决于当前 macOS 暴露的模式列表，可先运行 `b13pro-ctl modes` 查看实机支持情况。
+
 ### 正常生效后的状态长什么样？
 
 运行 `b13pro-ctl status`，看到最后一行 `optimal=yes` 就说明全部生效了：
@@ -106,6 +132,8 @@ display=ICND 8001D0 (DisplayID=2, ModeID=12)
 native_timing=3200x2400
 active_signal=3200x2400 (DPTimingModeId=41)
 logical_mode=1600x1200 (pixel=3200x2400, scale=2.0x, 60.00Hz)
+pixel_mapping=pixel-perfect 1:1
+pixel_perfect=yes
 physical_size=27x20cm
 hdr_pq=false
 gpu_dither=false
@@ -145,6 +173,8 @@ optimal=yes
     "height": 20,
     "width": 27
   },
+  "pixel_mapping": "pixel-perfect 1:1",
+  "pixel_perfect": true,
   "status": "online"
 }
 ```

@@ -11,13 +11,14 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#import <strings.h>
 #import <sys/file.h>
 #import <unistd.h>
 
 #include "embedded_edid.h"
 
 #ifndef B13PRO_VERSION
-#define B13PRO_VERSION "1.0.0"
+#define B13PRO_VERSION "1.1.0"
 #endif
 
 // Target display identifiers: Bigme B13 Pro / ICND 8001D0
@@ -25,7 +26,7 @@ static const uint32_t kTargetVendorID = 0x0e0f; // "CPO"
 static const uint32_t kTargetModelID  = 0x1f41; // 8001
 static NSString *const kTargetProductSubstr = @"ICND 8001D0";
 
-// Default optimal parameters for Bigme B13 Pro (ICND 8001D0)
+// Default optimal physical panel parameters for Bigme B13 Pro (ICND 8001D0)
 static const int    kDefaultPhysW   = 3200;
 static const int    kDefaultPhysH   = 2400;
 static const int    kDefaultLogW    = 1600;
@@ -48,6 +49,42 @@ static const int    kMaxEDIDInjectAttempts  = 2;
 static const double kEdidStickWaitSec       = 5.0;
 static const double kEdidRetryCooldownSec   = 4.0;
 static const double kModeSwitchSettleSec    = 0.75;
+
+// Supported logical mode presets on top of 3200x2400 physical wire timing
+typedef enum {
+    PixelMappingExact1to1 = 0, // 3200x2400 fb -> 3200x2400 wire -> 3200x2400 panel (1:1)
+    PixelMappingInteger2to1,   // 1600x1200 fb -> 3200x2400 wire -> 3200x2400 panel (2:1)
+    PixelMappingScaled         // non-integer fb -> single-pass DCP scale -> 3200x2400 wire
+} PixelMappingKind;
+
+typedef struct {
+    const char *spec;       // Canonical specifier, e.g. "1600x1200@2x"
+    const char *shortSpec;  // Shorthand without scale, e.g. "1600x1200"
+    const char *alias;      // Friendly alias, e.g. "default", "native", "macbook"
+    int logicalW;
+    int logicalH;
+    double scale;
+    PixelMappingKind mapping;
+    const char *note;
+} ModePreset;
+
+static const ModePreset kModePresets[] = {
+    // Pixel-perfect / integer-aligned modes (3)
+    {"1600x1200@2x", "1600x1200", "default", 1600, 1200, 2.0, PixelMappingExact1to1,
+     "pixel-perfect 1:1, default (~300 PPI)"},
+    {"3200x2400@1x", "3200x2400", "native",  3200, 2400, 1.0, PixelMappingExact1to1,
+     "pixel-perfect 1:1, native 1x"},
+    {"800x600@2x",   "800x600",   "large",    800,  600, 2.0, PixelMappingInteger2to1,
+     "integer 2:1, extra-large HiDPI"},
+    // High-quality single-pass DCP scaled HiDPI modes (3)
+    {"1280x960@2x",  "1280x960",  "macbook", 1280,  960, 2.0, PixelMappingScaled,
+     "scaled HiDPI (2560x1920 fb, MacBook-like text size)"},
+    {"1440x1080@2x", "1440x1080", "medium",  1440, 1080, 2.0, PixelMappingScaled,
+     "scaled HiDPI (2880x2160 fb, between 1280x960 and 1600x1200)"},
+    {"1920x1440@2x", "1920x1440", "wide",    1920, 1440, 2.0, PixelMappingScaled,
+     "scaled HiDPI (3840x2880 supersampled fb, larger workspace)"},
+};
+static const size_t kModePresetCount = sizeof(kModePresets) / sizeof(kModePresets[0]);
 
 // Private Apple Silicon DCP IOAVService symbols (loaded lazily via dlopen/dlsym)
 typedef CFTypeRef IOAVServiceRef;
@@ -114,8 +151,8 @@ static NSString *lockFilePath(void) {
 }
 
 // Acquire an advisory exclusive lock via flock(2).
-// Note: We intentionally do NOT unlink the lock file on release so concurrent callers
-// always synchronize on the same inode; the kernel automatically releases the lock on exit/crash.
+// We intentionally do NOT unlink the lock file on release so concurrent callers
+// synchronize on the same inode; the kernel automatically releases the lock on exit/crash.
 static int acquireInstanceLock(void) {
     NSString *path = lockFilePath();
     int fd = open([path fileSystemRepresentation], O_CREAT | O_RDWR, 0600);
@@ -156,6 +193,46 @@ static void releaseInstanceLock(int fd) {
         (void)flock(fd, LOCK_UN);
         close(fd);
     }
+}
+
+static const ModePreset *findModePreset(const char *input) {
+    if (!input || input[0] == '\0') return NULL;
+    for (size_t i = 0; i < kModePresetCount; i++) {
+        const ModePreset *p = &kModePresets[i];
+        if (strcasecmp(input, p->spec) == 0 ||
+            strcasecmp(input, p->shortSpec) == 0 ||
+            strcasecmp(input, p->alias) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static const char *mappingKindLabel(PixelMappingKind kind) {
+    switch (kind) {
+        case PixelMappingExact1to1:   return "pixel-perfect 1:1";
+        case PixelMappingInteger2to1: return "integer 2:1";
+        case PixelMappingScaled:      return "scaled (single-pass DCP)";
+    }
+    return "scaled";
+}
+
+static NSString *classifyLivePixelMapping(int activeW, int activeH, int pixelW, int pixelH, BOOL *outExact1to1) {
+    if (outExact1to1) *outExact1to1 = NO;
+    if (activeW != kDefaultPhysW || activeH != kDefaultPhysH) {
+        return @"non-native wire";
+    }
+    if (pixelW == kDefaultPhysW && pixelH == kDefaultPhysH) {
+        if (outExact1to1) *outExact1to1 = YES;
+        return @"pixel-perfect 1:1";
+    }
+    if (pixelW > 0 && pixelH > 0 &&
+        (activeW % pixelW == 0) && (activeH % pixelH == 0) &&
+        (activeW / pixelW == activeH / pixelH)) {
+        int factor = activeW / pixelW;
+        return [NSString stringWithFormat:@"integer %d:1", factor];
+    }
+    return @"scaled (single-pass DCP)";
 }
 
 static EDIDExpectation defaultExpectation(void) {
@@ -535,9 +612,29 @@ static BOOL isResolutionMatching(const DisplayTelemetry *t, const EDIDExpectatio
     return dimsMatch && hzMatch;
 }
 
-static BOOL isFullyOptimal(const DisplayTelemetry *t, const EDIDExpectation *exp) {
+static BOOL isAnyPresetResolution(const DisplayTelemetry *t, double targetHz) {
+    if (t->displayID == kCGNullDirectDisplay) return NO;
+    BOOL hzMatch = (t->refreshHz <= 0.0 || fabs(t->refreshHz - targetHz) < kHzTolerance);
+    if (!hzMatch) return NO;
+    for (size_t i = 0; i < kModePresetCount; i++) {
+        const ModePreset *p = &kModePresets[i];
+        int pw = (int)llround((double)p->logicalW * p->scale);
+        int ph = (int)llround((double)p->logicalH * p->scale);
+        if (t->logicalW == p->logicalW && t->logicalH == p->logicalH &&
+            t->pixelW == pw && t->pixelH == ph) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL isFullyOptimal(const DisplayTelemetry *t, const EDIDExpectation *exp, BOOL allowAnyPreset) {
     if (!isEDIDMatching(t, exp)) return NO;
-    if (exp->strictLogicalMatch && !isResolutionMatching(t, exp)) return NO;
+    if (allowAnyPreset) {
+        if (!isAnyPresetResolution(t, exp->preferredHz)) return NO;
+    } else if (exp->strictLogicalMatch && !isResolutionMatching(t, exp)) {
+        return NO;
+    }
     return (t->ditherState == 0);
 }
 
@@ -552,18 +649,18 @@ static BOOL setDitherEnabled(BOOL enable) {
     return (kr == KERN_SUCCESS);
 }
 
-static BOOL switchToMode(CGDirectDisplayID displayID,
-                         size_t targetLogW,
-                         size_t targetLogH,
-                         double targetScale,
-                         double targetHz) {
-    if (displayID == kCGNullDirectDisplay) return NO;
+static CGDisplayModeRef copyBestDisplayMode(CGDirectDisplayID displayID,
+                                            size_t targetLogW,
+                                            size_t targetLogH,
+                                            double targetScale,
+                                            double targetHz) {
+    if (displayID == kCGNullDirectDisplay) return NULL;
 
     NSDictionary *opts = @{
         (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES
     };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(displayID, (__bridge CFDictionaryRef)opts);
-    if (!modes) return NO;
+    if (!modes) return NULL;
 
     size_t expectedPixelW = (size_t)llround((double)targetLogW * targetScale);
     size_t expectedPixelH = (size_t)llround((double)targetLogH * targetScale);
@@ -599,13 +696,20 @@ static BOOL switchToMode(CGDirectDisplayID displayID,
         }
     }
 
-    if (!bestMode) {
-        CFRelease(modes);
-        return NO;
+    if (bestMode) {
+        CGDisplayModeRetain(bestMode);
     }
-
-    CGDisplayModeRetain(bestMode);
     CFRelease(modes);
+    return bestMode;
+}
+
+static BOOL switchToMode(CGDirectDisplayID displayID,
+                         size_t targetLogW,
+                         size_t targetLogH,
+                         double targetScale,
+                         double targetHz) {
+    CGDisplayModeRef bestMode = copyBestDisplayMode(displayID, targetLogW, targetLogH, targetScale, targetHz);
+    if (!bestMode) return NO;
 
     CGDisplayConfigRef cfg = NULL;
     CGError err = CGBeginDisplayConfiguration(&cfg);
@@ -671,36 +775,58 @@ static BOOL ensurePhysicalTiming(int targetW, int targetH, double targetHz, BOOL
 
 // MARK: - Output Formatting
 
-static void printTelemetryText(const DisplayTelemetry *t, const EDIDExpectation *exp) {
+static void printJSONObject(id obj) {
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:obj
+                                                   options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys)
+                                                     error:&err];
+    if (!json || err) {
+        fprintf(stderr, "[ERROR] Failed to serialize JSON output: %s\n",
+                err ? [err.localizedDescription UTF8String] : "unknown error");
+        return;
+    }
+    fwrite(json.bytes, 1, json.length, stdout);
+    fputc('\n', stdout);
+}
+
+static void printTelemetryText(const DisplayTelemetry *t, const EDIDExpectation *exp, BOOL allowAnyPreset) {
     if (!t->online && t->displayID == kCGNullDirectDisplay) {
         printf("status=offline\n");
         printf("display=ICND 8001D0 (not connected)\n");
         return;
     }
-    BOOL optimal = isFullyOptimal(t, exp);
+    BOOL optimal = isFullyOptimal(t, exp, allowAnyPreset);
+    BOOL exact1to1 = NO;
+    NSString *mapping = classifyLivePixelMapping(t->activeW, t->activeH, t->pixelW, t->pixelH, &exact1to1);
     double scale = t->logicalW > 0 ? (double)t->pixelW / (double)t->logicalW : 0.0;
+
     printf("status=online\n");
     printf("display=ICND 8001D0 (DisplayID=%u, ModeID=%d)\n", t->displayID, t->currentModeID);
     printf("native_timing=%dx%d\n", t->nativeW, t->nativeH);
     printf("active_signal=%dx%d (DPTimingModeId=%d)\n", t->activeW, t->activeH, t->timingID);
     printf("logical_mode=%dx%d (pixel=%dx%d, scale=%.1fx, %.2fHz)\n",
            t->logicalW, t->logicalH, t->pixelW, t->pixelH, scale, t->refreshHz);
+    printf("pixel_mapping=%s\n", [mapping UTF8String]);
+    printf("pixel_perfect=%s\n", exact1to1 ? "yes" : "no");
     printf("physical_size=%dx%dcm\n", t->sizeCmW, t->sizeCmH);
     printf("hdr_pq=%s\n", t->hdrPQ ? "true" : "false");
     printf("gpu_dither=%s\n", t->ditherState == 0 ? "false" : (t->ditherState == 1 ? "true" : "unknown"));
     printf("optimal=%s\n", optimal ? "yes" : "no");
 }
 
-static void printTelemetryJSON(const DisplayTelemetry *t, const EDIDExpectation *exp) {
+static void printTelemetryJSON(const DisplayTelemetry *t, const EDIDExpectation *exp, BOOL allowAnyPreset) {
     NSDictionary *payload = nil;
     if (!t->online && t->displayID == kCGNullDirectDisplay) {
         payload = @{
             @"status": @"offline",
             @"display": kTargetProductSubstr,
             @"connected": @NO,
+            @"pixel_perfect": @NO,
             @"optimal": @NO
         };
     } else {
+        BOOL exact1to1 = NO;
+        NSString *mapping = classifyLivePixelMapping(t->activeW, t->activeH, t->pixelW, t->pixelH, &exact1to1);
         double scale = t->logicalW > 0 ? (double)t->pixelW / (double)t->logicalW : 0.0;
         id ditherObj = (t->ditherState == 0) ? @NO : ((t->ditherState == 1) ? @YES : [NSNull null]);
         payload = @{
@@ -723,29 +849,172 @@ static void printTelemetryJSON(const DisplayTelemetry *t, const EDIDExpectation 
                 @"scale": @(scale),
                 @"refresh_hz": @(t->refreshHz)
             },
+            @"pixel_mapping": mapping,
+            @"pixel_perfect": @(exact1to1),
             @"physical_size_cm": @{@"width": @(t->sizeCmW), @"height": @(t->sizeCmH)},
             @"hdr_pq": @(t->hdrPQ),
             @"gpu_dither": ditherObj,
-            @"optimal": @(isFullyOptimal(t, exp))
+            @"optimal": @(isFullyOptimal(t, exp, allowAnyPreset))
         };
     }
-
-    NSError *err = nil;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:payload
-                                                   options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys)
-                                                     error:&err];
-    if (!json || err) {
-        fprintf(stderr, "[ERROR] Failed to serialize JSON status: %s\n",
-                err ? [err.localizedDescription UTF8String] : "unknown error");
-        return;
-    }
-    fwrite(json.bytes, 1, json.length, stdout);
-    fputc('\n', stdout);
+    printJSONObject(payload);
 }
 
 // MARK: - Subcommands
 
-static int cmdApply(NSString *customEdidPath, BOOL force) {
+static int cmdModes(BOOL jsonOut) {
+    DisplayTelemetry t = collectTelemetry();
+    BOOL connected = (t.displayID != kCGNullDirectDisplay);
+
+    NSMutableArray<NSDictionary *> *presetEntries = [NSMutableArray arrayWithCapacity:kModePresetCount];
+    for (size_t i = 0; i < kModePresetCount; i++) {
+        const ModePreset *p = &kModePresets[i];
+        int pw = (int)llround((double)p->logicalW * p->scale);
+        int ph = (int)llround((double)p->logicalH * p->scale);
+        BOOL available = NO;
+        if (connected) {
+            CGDisplayModeRef m = copyBestDisplayMode(t.displayID,
+                                                     (size_t)p->logicalW,
+                                                     (size_t)p->logicalH,
+                                                     p->scale,
+                                                     kDefaultHz);
+            if (m) {
+                available = YES;
+                CGDisplayModeRelease(m);
+            }
+        }
+        BOOL active = (connected &&
+                       t.logicalW == p->logicalW && t.logicalH == p->logicalH &&
+                       t.pixelW == pw && t.pixelH == ph);
+
+        [presetEntries addObject:@{
+            @"spec": [NSString stringWithUTF8String:p->spec],
+            @"alias": [NSString stringWithUTF8String:p->alias],
+            @"logical_width": @(p->logicalW),
+            @"logical_height": @(p->logicalH),
+            @"scale": @(p->scale),
+            @"pixel_width": @(pw),
+            @"pixel_height": @(ph),
+            @"mapping": [NSString stringWithUTF8String:mappingKindLabel(p->mapping)],
+            @"note": [NSString stringWithUTF8String:p->note],
+            @"available": connected ? @(available) : [NSNull null],
+            @"active": @(active)
+        }];
+    }
+
+    // Collect deduplicated live macOS modes if display is online
+    NSMutableArray<NSDictionary *> *liveModes = [NSMutableArray array];
+    if (connected) {
+        NSDictionary *opts = @{
+            (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES
+        };
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(t.displayID, (__bridge CFDictionaryRef)opts);
+        if (modes) {
+            NSMutableDictionary<NSString *, NSDictionary *> *dedup = [NSMutableDictionary dictionary];
+            CFIndex count = CFArrayGetCount(modes);
+            for (CFIndex i = 0; i < count; i++) {
+                CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+                int w = (int)CGDisplayModeGetWidth(m);
+                int h = (int)CGDisplayModeGetHeight(m);
+                int pw = (int)CGDisplayModeGetPixelWidth(m);
+                int ph = (int)CGDisplayModeGetPixelHeight(m);
+                if (w <= 0 || h <= 0) continue;
+                double scale = (double)pw / (double)w;
+                double hz = CGDisplayModeGetRefreshRate(m);
+                uint32_t flags = CGDisplayModeGetIOFlags(m);
+
+                NSString *key = [NSString stringWithFormat:@"%dx%d@%dx%d", w, h, pw, ph];
+                int score = (fabs(hz - kDefaultHz) < kHzTolerance ? 100 : 0) +
+                            ((flags & kDisplayModeNativeFlag) ? 50 : 0) +
+                            ((flags & kDisplayModeDefaultFlag) ? 20 : 0) +
+                            (CGDisplayModeIsUsableForDesktopGUI(m) ? 15 : 0);
+
+                NSDictionary *existing = dedup[key];
+                if (!existing || score > [existing[@"_score"] intValue]) {
+                    BOOL exact1to1 = NO;
+                    NSString *mapping = classifyLivePixelMapping(kDefaultPhysW, kDefaultPhysH, pw, ph, &exact1to1);
+                    BOOL active = (t.logicalW == w && t.logicalH == h && t.pixelW == pw && t.pixelH == ph);
+                    dedup[key] = @{
+                        @"_score": @(score),
+                        @"logical_width": @(w),
+                        @"logical_height": @(h),
+                        @"pixel_width": @(pw),
+                        @"pixel_height": @(ph),
+                        @"scale": @(scale),
+                        @"refresh_hz": @(hz),
+                        @"mapping": mapping,
+                        @"pixel_perfect": @(exact1to1),
+                        @"active": @(active)
+                    };
+                }
+            }
+            CFRelease(modes);
+
+            NSArray<NSDictionary *> *sorted = [[dedup allValues] sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                int wa = [a[@"logical_width"] intValue], wb = [b[@"logical_width"] intValue];
+                if (wa != wb) return wa > wb ? NSOrderedAscending : NSOrderedDescending;
+                double sa = [a[@"scale"] doubleValue], sb = [b[@"scale"] doubleValue];
+                if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+
+            for (NSDictionary *entry in sorted) {
+                NSMutableDictionary *clean = [entry mutableCopy];
+                [clean removeObjectForKey:@"_score"];
+                [liveModes addObject:clean];
+            }
+        }
+    }
+
+    if (jsonOut) {
+        NSDictionary *payload = @{
+            @"display": kTargetProductSubstr,
+            @"connected": @(connected),
+            @"active_signal": connected ? @{@"width": @(t.activeW), @"height": @(t.activeH)} : [NSNull null],
+            @"presets": presetEntries,
+            @"available_modes": liveModes
+        };
+        printJSONObject(payload);
+        return 0;
+    }
+
+    printf("Supported presets (physical wire locked at 3200x2400 @ 60Hz):\n");
+    for (NSDictionary *p in presetEntries) {
+        const char *spec = [p[@"spec"] UTF8String];
+        const char *alias = [p[@"alias"] UTF8String];
+        const char *note = [p[@"note"] UTF8String];
+        BOOL active = [p[@"active"] boolValue];
+        const char *availTag = "offline";
+        if (connected) {
+            availTag = [p[@"available"] boolValue] ? "available" : "unavailable";
+        }
+        printf("  %s %-14s (alias: %-7s) [%-11s] %s\n",
+               active ? "*" : " ", spec, alias, availTag, note);
+    }
+
+    if (!connected) {
+        printf("\nDisplay ICND 8001D0 is not connected. Connect it to inspect live macOS display modes.\n");
+        return 0;
+    }
+
+    printf("\nLive macOS modes for ICND 8001D0 (DisplayID=%u, active_signal=%dx%d):\n",
+           t.displayID, t.activeW, t.activeH);
+    for (NSDictionary *m in liveModes) {
+        BOOL active = [m[@"active"] boolValue];
+        printf("  %s %4dx%-4d @ %.1fx  (fb %4dx%-4d, %5.2fHz)  [%s]\n",
+               active ? "*" : " ",
+               [m[@"logical_width"] intValue],
+               [m[@"logical_height"] intValue],
+               [m[@"scale"] doubleValue],
+               [m[@"pixel_width"] intValue],
+               [m[@"pixel_height"] intValue],
+               [m[@"refresh_hz"] doubleValue],
+               [m[@"mapping"] UTF8String]);
+    }
+    return 0;
+}
+
+static int cmdApply(NSString *customEdidPath, const ModePreset *selectedPreset, BOOL force) {
     const IOAVSymbols *syms = NULL;
     if (!ensureIOAVSymbolsOrLog(&syms)) return 1;
 
@@ -769,48 +1038,65 @@ static int cmdApply(NSString *customEdidPath, BOOL force) {
         return 2;
     }
 
+    if (selectedPreset) {
+        exp.logicalW = selectedPreset->logicalW;
+        exp.logicalH = selectedPreset->logicalH;
+        exp.logicalScale = selectedPreset->scale;
+        exp.strictLogicalMatch = YES;
+    }
+
     DisplayTelemetry t = collectTelemetry();
     if (!t.online && t.displayID == kCGNullDirectDisplay) {
         printf("[INFO] External E-Ink display (ICND 8001D0) is not connected. Nothing to do.\n");
         return 0;
     }
 
-    // Fast path 1: EDID and logical resolution already match target
+    const char *modeLabel = selectedPreset ? selectedPreset->spec : "default";
+
+    // Fast path 1: EDID and requested logical resolution already match target
     if (!force && isEDIDMatching(&t, &exp) && (!exp.strictLogicalMatch || isResolutionMatching(&t, &exp))) {
         if (t.ditherState != 0) {
             if (setDitherEnabled(NO)) {
                 t = collectTelemetry();
-                printf("[OK] Display already at %dx%d native / %dx%d (%.1fx); disabled GPU dithering.\n",
+                printf("[OK] Display already at %dx%d wire / %dx%d (%.1fx); disabled GPU dithering.\n",
                        exp.preferredW, exp.preferredH, exp.logicalW, exp.logicalH, exp.logicalScale);
             } else {
-                fprintf(stderr, "[WARN] Display resolution optimal, but failed to disable GPU dithering.\n");
+                fprintf(stderr, "[WARN] Display resolution matches target, but failed to disable GPU dithering.\n");
                 t = collectTelemetry();
             }
         } else {
-            printf("[OK] Display already in optimal state (%dx%d native / %dx%d %.1fx / dither off). Idempotent no-op.\n",
+            printf("[OK] Display already in optimal state (%dx%d wire / %dx%d %.1fx / dither off). Idempotent no-op.\n",
                    exp.preferredW, exp.preferredH, exp.logicalW, exp.logicalH, exp.logicalScale);
         }
-        printTelemetryText(&t, &exp);
-        return isFullyOptimal(&t, &exp) ? 0 : 1;
+        printTelemetryText(&t, &exp, NO);
+        return isFullyOptimal(&t, &exp, NO) ? 0 : 1;
     }
 
-    // Fast path 2: Target EDID already active, only logical mode or dithering drifted
+    // Fast path 2: Target EDID already active, only logical mode or dithering changed
     if (!force && isEDIDMatching(&t, &exp)) {
-        printf("[STEP] Optimized EDID already active; enforcing %dx%d (%.1fx) and disabling dithering...\n",
-               exp.logicalW, exp.logicalH, exp.logicalScale);
+        printf("[STEP] Optimized EDID already active; switching to %dx%d (%.1fx, %s) and disabling dithering...\n",
+               exp.logicalW, exp.logicalH, exp.logicalScale, modeLabel);
         CGDirectDisplayID did = (t.displayID != kCGNullDirectDisplay) ? t.displayID : waitForCGDisplay(kCGDisplayWaitSec);
         if (did == kCGNullDirectDisplay ||
             !switchToMode(did, (size_t)exp.logicalW, (size_t)exp.logicalH, exp.logicalScale, exp.preferredHz)) {
-            fprintf(stderr, "[WARN] Failed to switch to %dx%d (%.1fx) directly.\n",
+            fprintf(stderr, "[ERROR] Requested mode %dx%d@%.0fx is not exposed by macOS for this display.\n",
                     exp.logicalW, exp.logicalH, exp.logicalScale);
+            fprintf(stderr, "        Run 'b13pro-ctl modes' to inspect currently available modes.\n");
+            t = collectTelemetry();
+            printTelemetryText(&t, &exp, NO);
+            return 1;
         }
         pumpRunLoopSeconds(kModeSwitchSettleSec);
         if (!setDitherEnabled(NO)) {
             fprintf(stderr, "[WARN] Could not set enableDither=false on IOMobileFramebufferShim.\n");
         }
         t = collectTelemetry();
-        printTelemetryText(&t, &exp);
-        return isFullyOptimal(&t, &exp) ? 0 : 1;
+        if (t.activeW != exp.preferredW || t.activeH != exp.preferredH) {
+            fprintf(stderr, "[WARN] Active DisplayPort signal changed to %dx%d (expected %dx%d). Panel-side scaling may occur.\n",
+                    t.activeW, t.activeH, exp.preferredW, exp.preferredH);
+        }
+        printTelemetryText(&t, &exp, NO);
+        return isFullyOptimal(&t, &exp, NO) ? 0 : 1;
     }
 
     // Phase 1: Ensure hardware DP timing matches target preferred resolution before injecting virtual EDID.
@@ -861,19 +1147,20 @@ static int cmdApply(NSString *customEdidPath, BOOL force) {
 
     if (!edidApplied) {
         fprintf(stderr, "[ERROR] Failed to stabilize optimized EDID.\n");
-        printTelemetryText(&t, &exp);
+        printTelemetryText(&t, &exp, NO);
         return 1;
     }
 
-    // Phase 3: Wait for CoreGraphics to expose the re-attached DisplayID, then ensure target logical mode
-    printf("[STEP 3/4] Ensuring logical mode %dx%d (%.1fx, %.2fHz)...\n",
-           exp.logicalW, exp.logicalH, exp.logicalScale, exp.preferredHz);
+    // Phase 3: Wait for CoreGraphics to expose the re-attached DisplayID, then enforce requested logical mode
+    printf("[STEP 3/4] Ensuring logical mode %dx%d (%.1fx, %.2fHz, %s)...\n",
+           exp.logicalW, exp.logicalH, exp.logicalScale, exp.preferredHz, modeLabel);
     CGDirectDisplayID did = waitForCGDisplay(kCGDisplayWaitSec);
     t = collectTelemetry();
     if (did != kCGNullDirectDisplay && !isResolutionMatching(&t, &exp)) {
         if (!switchToMode(did, (size_t)exp.logicalW, (size_t)exp.logicalH, exp.logicalScale, exp.preferredHz)) {
-            fprintf(stderr, "[WARN] Could not explicitly switch to %dx%d (%.1fx).\n",
+            fprintf(stderr, "[ERROR] Requested mode %dx%d@%.0fx is not exposed by macOS for this display.\n",
                     exp.logicalW, exp.logicalH, exp.logicalScale);
+            fprintf(stderr, "        Run 'b13pro-ctl modes' to inspect currently available modes.\n");
         }
         pumpRunLoopSeconds(kModeSwitchSettleSec);
     }
@@ -885,9 +1172,13 @@ static int cmdApply(NSString *customEdidPath, BOOL force) {
     }
 
     t = collectTelemetry();
+    if (t.activeW != exp.preferredW || t.activeH != exp.preferredH) {
+        fprintf(stderr, "[WARN] Active DisplayPort signal changed to %dx%d (expected %dx%d). Panel-side scaling may occur.\n",
+                t.activeW, t.activeH, exp.preferredW, exp.preferredH);
+    }
     printf("[DONE] Fine-tune complete.\n");
-    printTelemetryText(&t, &exp);
-    return isFullyOptimal(&t, &exp) ? 0 : 1;
+    printTelemetryText(&t, &exp, NO);
+    return isFullyOptimal(&t, &exp, NO) ? 0 : 1;
 }
 
 static int cmdReset(BOOL restoreDither) {
@@ -921,17 +1212,26 @@ static int cmdReset(BOOL restoreDither) {
 
 // MARK: - CLI Parsing & Entrypoint
 
+static void printSupportedModesList(FILE *stream) {
+    fprintf(stream, "Supported --mode values (physical wire locked at 3200x2400@60Hz):\n");
+    for (size_t i = 0; i < kModePresetCount; i++) {
+        const ModePreset *p = &kModePresets[i];
+        fprintf(stream, "  %-14s (alias: %-7s)  %s\n", p->spec, p->alias, p->note);
+    }
+}
+
 static void printUsage(FILE *stream) {
     fprintf(stream,
             "Usage: b13pro-ctl [options] [command] [args]\n\n"
             "Optimize Bigme B13 Pro (ICND 8001D0) E-Ink display on Apple Silicon Macs:\n"
             "  - 3200x2400@60Hz native DisplayPort signal (1:1 physical pixel alignment)\n"
-            "  - 1600x1200 (2x HiDPI) logical mode (~300 PPI)\n"
+            "  - Default 1600x1200 (2x HiDPI) + 5 optional preset modes via --mode\n"
             "  - 8-bit RGB Full output without bogus HDR10/BT.2020 metadata\n"
             "  - Apple Silicon GPU temporal dithering disabled\n\n"
             "Commands:\n"
-            "  apply [--force] [--edid <path>]  Apply optimizations (default command).\n"
-            "                                   Uses the built-in optimized EDID unless --edid is set.\n"
+            "  apply [--mode <spec>] [--force] [--edid <path>]\n"
+            "                                   Apply optimizations (default command).\n"
+            "  modes [--json]                   List supported presets and live macOS modes.\n"
             "  status [--json]                  Show current hardware timing, mode, and dither state.\n"
             "  detect                           Check whether ICND 8001D0 is connected (exit 0/1).\n"
             "  reset [--restore-dither]         Restore factory EDID in memory (non-destructive).\n"
@@ -940,7 +1240,8 @@ static void printUsage(FILE *stream) {
             "Global Options:\n"
             "  --wait <seconds>                 Wait N seconds before running the command.\n"
             "  -v, --version                    Show version information.\n"
-            "  -h, --help                       Show this help message.\n");
+            "  -h, --help                       Show this help message.\n\n");
+    printSupportedModesList(stream);
 }
 
 static void printVersion(void) {
@@ -971,6 +1272,7 @@ int main(int argc, const char *argv[]) {
         NSString *cmd = nil;
         NSString *edidPath = nil;
         NSString *ditherArg = nil;
+        const ModePreset *selectedPreset = NULL;
         BOOL force = NO;
         BOOL jsonOut = NO;
         BOOL restoreDither = NO;
@@ -1002,6 +1304,21 @@ int main(int argc, const char *argv[]) {
                 edidPath = [NSString stringWithUTF8String:argv[++i]];
                 continue;
             }
+            if (strcmp(arg, "--mode") == 0) {
+                if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                    fprintf(stderr, "[ERROR] --mode requires a mode specifier.\n");
+                    printSupportedModesList(stderr);
+                    return 2;
+                }
+                const char *modeStr = argv[++i];
+                selectedPreset = findModePreset(modeStr);
+                if (!selectedPreset) {
+                    fprintf(stderr, "[ERROR] Unsupported --mode value: '%s'\n", modeStr);
+                    printSupportedModesList(stderr);
+                    return 2;
+                }
+                continue;
+            }
             if (strcmp(arg, "--force") == 0) {
                 force = YES;
                 continue;
@@ -1022,6 +1339,7 @@ int main(int argc, const char *argv[]) {
 
             if (!cmd) {
                 if (strcmp(arg, "apply") == 0 ||
+                    strcmp(arg, "modes") == 0 ||
                     strcmp(arg, "status") == 0 ||
                     strcmp(arg, "detect") == 0 ||
                     strcmp(arg, "reset") == 0 ||
@@ -1060,23 +1378,31 @@ int main(int argc, const char *argv[]) {
                 fprintf(stderr, "[ERROR] --json / --restore-dither are not valid with 'apply'.\n");
                 return 2;
             }
+            if (!selectedPreset && !edidPath) {
+                selectedPreset = &kModePresets[0]; // default 1600x1200@2x
+            }
+        } else if ([cmd isEqualToString:@"modes"]) {
+            if (force || edidPath || selectedPreset || restoreDither) {
+                fprintf(stderr, "[ERROR] Only --json and --wait are valid with 'modes'.\n");
+                return 2;
+            }
         } else if ([cmd isEqualToString:@"status"]) {
-            if (force || edidPath || restoreDither) {
+            if (force || edidPath || selectedPreset || restoreDither) {
                 fprintf(stderr, "[ERROR] Only --json and --wait are valid with 'status'.\n");
                 return 2;
             }
         } else if ([cmd isEqualToString:@"detect"]) {
-            if (force || edidPath || jsonOut || restoreDither) {
+            if (force || edidPath || selectedPreset || jsonOut || restoreDither) {
                 fprintf(stderr, "[ERROR] 'detect' only accepts --wait.\n");
                 return 2;
             }
         } else if ([cmd isEqualToString:@"reset"]) {
-            if (force || edidPath || jsonOut) {
+            if (force || edidPath || selectedPreset || jsonOut) {
                 fprintf(stderr, "[ERROR] Only --restore-dither and --wait are valid with 'reset'.\n");
                 return 2;
             }
         } else if ([cmd isEqualToString:@"dither"]) {
-            if (force || edidPath || jsonOut || restoreDither) {
+            if (force || edidPath || selectedPreset || jsonOut || restoreDither) {
                 fprintf(stderr, "[ERROR] 'dither' only accepts <off|on> and --wait.\n");
                 return 2;
             }
@@ -1101,13 +1427,16 @@ int main(int argc, const char *argv[]) {
             printf("ICND 8001D0 not connected\n");
             return 1;
         }
+        if ([cmd isEqualToString:@"modes"]) {
+            return cmdModes(jsonOut);
+        }
         if ([cmd isEqualToString:@"status"]) {
             DisplayTelemetry t = collectTelemetry();
             EDIDExpectation exp = defaultExpectation();
             if (jsonOut) {
-                printTelemetryJSON(&t, &exp);
+                printTelemetryJSON(&t, &exp, YES);
             } else {
-                printTelemetryText(&t, &exp);
+                printTelemetryText(&t, &exp, YES);
             }
             return 0;
         }
@@ -1118,7 +1447,7 @@ int main(int argc, const char *argv[]) {
 
         int exitCode = 0;
         if ([cmd isEqualToString:@"apply"]) {
-            exitCode = cmdApply(edidPath, force);
+            exitCode = cmdApply(edidPath, selectedPreset, force);
         } else if ([cmd isEqualToString:@"reset"]) {
             exitCode = cmdReset(restoreDither);
         } else if ([cmd isEqualToString:@"dither"]) {

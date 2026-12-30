@@ -1,6 +1,6 @@
 PREFIX ?= $(HOME)/.local
 BINDIR := $(PREFIX)/bin
-VERSION ?= 1.0.0
+VERSION ?= 1.1.0
 
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/b13pro-ctl
